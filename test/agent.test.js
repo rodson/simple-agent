@@ -52,12 +52,12 @@ test("第一步总是由 Agent 自己检索知识库，结果以 tool 消息交�
   assert.equal(calls[0].messages[2].tool_calls[0].function.name, "search_knowledge_base");
 });
 
-test("知识库为空且未开联网：直接短路，不调用模型", async () => {
-  const { chat, calls } = fakeChat([{ content: "不该出现" }]);
+test("知识库为空且未开联网：不再短路，仍交给模型结合自身知识作答", async () => {
+  const { chat, calls } = fakeChat([{ content: "根据常识作答" }]);
   const { searchLocal } = fakeSearch([[]]);
   const result = await createAgent({ config: baseConfig, chat, searchLocal }).answer("问题");
-  assert.equal(calls.length, 0);
-  assert.match(result.answer, /知识库中没有相关信息/);
+  assert.equal(calls.length, 1);
+  assert.equal(result.answer, "根据常识作答");
   assert.deepEqual(result.sources, []);
 });
 
@@ -82,7 +82,7 @@ test("知识库为空且开了联网：用问题原文兜底搜一次网络", as
 });
 
 test("低于 MIN_SIMILARITY 的片段不交给模型，也不列为来源", async () => {
-  const { chat, calls } = fakeChat([{ content: "知识库中没有相关信息" }]);
+  const { chat, calls } = fakeChat([{ content: "答" }]);
   const { searchLocal } = fakeSearch([[hit("low.md", 0.3)]]);
   const result = await createAgent({ config: baseConfig, chat, searchLocal }).answer("问题");
   assert.deepEqual(result.sources, []);
@@ -291,17 +291,19 @@ test("重试后仍为空时给出兜底提示，不会无限循环", async () =>
   assert.equal(result.answer, "（模型没有返回内容）");
 });
 
-test("buildSystemPrompt：未开联网时只提本地知识库，不出现 search_web", () => {
+test("buildSystemPrompt：未开联网时只提本地知识库，且它只是作答辅助", () => {
   const prompt = buildSystemPrompt(false);
   assert.doesNotMatch(prompt, /search_web|网络/);
-  assert.match(prompt, /知识库中没有相关信息/);
+  assert.match(prompt, /当作回答的辅助/);
+  assert.doesNotMatch(prompt, /绝不凭常识编造|知识库中没有相关信息/);
+  assert.match(prompt, /凭自己的知识回答的内容不要标注来源/);
 });
 
 test("buildSystemPrompt：开启联网时是一份完整规则，不靠「放宽」前文，编号连续", () => {
   const prompt = buildSystemPrompt(true);
   assert.match(prompt, /search_web/);
-  assert.doesNotMatch(prompt, /放宽|只能依据 search_knowledge_base/);
-  assert.doesNotMatch(prompt, /「知识库中没有相关信息」/); // 兜底话术只有一种，不与本地模式混用
+  assert.doesNotMatch(prompt, /放宽|只能依据 search_knowledge_base|绝不凭常识编造|知识库中没有相关信息/);
+  assert.match(prompt, /当作回答的辅助/);
   const numbers = [...prompt.matchAll(/^(\d+)\. /gm)].map((m) => Number(m[1]));
   assert.deepEqual(
     numbers,

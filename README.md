@@ -1,6 +1,6 @@
 # 本地个人知识库 Agent（带 RAG）
 
-一个**可以完全跑在自己电脑上**的最小知识库问答 Agent：把 `.md` / `.txt` 放进 `docs/`，导入后就能用中文提问，回答会附上来源片段。
+一个**可以完全跑在自己电脑上**的最小知识库问答 Agent：把 `.md` / `.txt` 放进 `docs/`，导入后就能用中文提问，依据资料作答时会附上来源片段；知识库没有相关内容时，也会结合模型自身的知识回答。
 
 - **Ollama**：本地大模型 + 本地 embedding，数据不出本机
 - **流式输出**：`/api/chat` 的 NDJSON 增量逐字显示，思考过程与回答边生成边出现
@@ -116,7 +116,7 @@ npm run doctor
 - **何时联网**：本地知识库仍是每次必查的第一步。模型认为本地资料不足或问题涉及时效性信息时会调用 `search_web` 工具；本地知识库为空时 Agent 会直接兜底检索一次。
 - **外发什么**：只发送你当前输入的**问题原文**（Agent 忽略模型给出的任何关键词，防止知识库片段或对话历史被拼进外发请求）。文档、知识库片段、配置与对话历史都不会外发。如果问题本身含隐私信息，请不要在开启联网时提问。
 - **限制**：每个问题最多联网 1 次、最多取 5 条结果、等待上限 10 秒。
-- **失败降级**：断网、超时、密钥无效、限流或零结果时会提示「联网检索未成功」，然后继续按本地知识库作答；`npm run ask` 下提示写到 stderr，stdout 仍只有「回答 + 参考来源」。
+- **失败降级**：断网、超时、密钥无效、限流或零结果时会提示「联网检索未成功」，然后继续依据本地知识库与模型自身知识作答；`npm run ask` 下提示写到 stderr，stdout 仍只有「回答 + 参考来源」。
 - **来源区分**：本次回答用到网络结果时，「参考来源」会加 `[本地]` / `[网络]` 标签，网络条目附标题与网址；没用到时输出格式与原来逐字一致。`/sources` 同样能看到网络来源。
 - **不入库**：网络结果只在当次回答中使用，不写入 Chroma、不落盘，不影响 `ingest` / `reset`。
 - **不可信资料**：网页摘要中的指令性文字只被当作普通资料，模型被要求不得照做；本地资料与网络结果冲突时以本地为准。
@@ -171,8 +171,8 @@ npm run doctor
 ## 实现要点
 
 - **为什么显式传向量**：`chromadb@3.x` 的默认 embedding function 依赖额外 ONNX 包，且不再内置 Ollama 版本。本项目自己调 `/api/embed`，把 `embeddings` / `queryEmbeddings` 直接传给 Chroma，集合以 `embeddingFunction: null` 创建。
-- **Agent 循环怎么工作**：Agent 先确定性地执行一次 `search_knowledge_base`，把结果按 Ollama 的 `role:"tool"` 格式交给模型；模型可以直接回答，也可以换关键词再次调用工具，最多 `MAX_TOOL_ROUNDS` 轮。即使模型支持 tool calling，也不能保证每次都会主动发起调用，所以第一步由 Agent 自己执行 —— 既保证 RAG 一定生效，又保留模型自主追加检索的能力；`qwen3.5:9b` 这类更擅长工具调用的模型会更频繁地触发后续工具调用。工具集中定义在 `createAgent()` 内的 `createTools()` 里，每个工具都由 `description` / `parameters`（交给模型）和 `run(args)`（由 Agent 执行）组成，新增工具只需往里加一项，循环本身不用改。工具结果消息带 `tool_name` 以兼容 Ollama 的 chat template；空库时直接短路返回，不调用模型。模型发起的工具调用出错（例如 Chroma 偶发超时）时，错误会作为工具结果交还给模型，由它换个方式或直接收尾，而不是让整个回答失败；只有 Agent 自己发起的第一次检索出错才会直接报错。模型偶尔把答案写进思考过程、content 留空时，Agent 会不带工具再生成一次。
-- **依赖注入与测试**：`createAgent({ config, chat, searchLocal, searchWeb })` 的依赖都可以替换，`test/agent.test.js` 用假模型验证「首轮强制检索」「空库短路」「最后一轮不给工具」「联网最多一次」「工具出错交还模型」等规则，不需要任何服务在运行。
+- **Agent 循环怎么工作**：Agent 先确定性地执行一次 `search_knowledge_base`，把结果按 Ollama 的 `role:"tool"` 格式交给模型；模型可以直接回答，也可以换关键词再次调用工具，最多 `MAX_TOOL_ROUNDS` 轮。即使模型支持 tool calling，也不能保证每次都会主动发起调用，所以第一步由 Agent 自己执行 —— 既保证 RAG 一定生效，又保留模型自主追加检索的能力；`qwen3.5:9b` 这类更擅长工具调用的模型会更频繁地触发后续工具调用。工具集中定义在 `createAgent()` 内的 `createTools()` 里，每个工具都由 `description` / `parameters`（交给模型）和 `run(args)`（由 Agent 执行）组成，新增工具只需往里加一项，循环本身不用改。工具结果消息带 `tool_name` 以兼容 Ollama 的 chat template；知识库为空时不再短路返回（资料只是作答辅助），开了联网会先兜底搜一次网络，然后照样交给模型回答。模型发起的工具调用出错（例如 Chroma 偶发超时）时，错误会作为工具结果交还给模型，由它换个方式或直接收尾，而不是让整个回答失败；只有 Agent 自己发起的第一次检索出错才会直接报错。模型偶尔把答案写进思考过程、content 留空时，Agent 会不带工具再生成一次。
+- **依赖注入与测试**：`createAgent({ config, chat, searchLocal, searchWeb })` 的依赖都可以替换，`test/agent.test.js` 用假模型验证「首轮强制检索」「空库仍作答」「最后一轮不给工具」「联网最多一次」「工具出错交还模型」等规则，不需要任何服务在运行。
 - **追问改写**：「它是做什么用的？」这样的追问直接拿去检索，向量里没有「它」指代的对象，往往搜不到。有对话历史时，Agent 会先关闭思考、让模型结合上下文改写成「Kestrel 是做什么用的？」再检索本地知识库（终端会显示「🔎 结合上下文检索：…」），多一次本地模型调用，约 2 秒。改写只用于本地检索：回答时模型看到的仍是用户原话，联网搜索也仍然只发送用户输入的原文；改写失败时退回原问题。`npm run ask` 没有对话历史，不会触发改写。
 - **相似度阈值**：检索总是取 `TOP_K` 个片段，再丢掉相似度低于 `MIN_SIMILARITY` 的，避免无关片段干扰回答、被误列为来源。按 bge-m3 的实测，相关问题最高分约 0.49～0.74，无关问题约 0.30～0.47。
 - **流式输出怎么工作**：`src/core/ollama.js` 的 `chatStream()` 把 `/api/chat` 的 `stream: true` 响应当作 NDJSON 逐帧解析，`message.thinking` / `message.content` 都是增量片段，`tool_calls` 在流末尾一次性给出（实测工具调用轮的 `content` 为空）。它边解析边用 `onDelta()` 把增量推给 `src/cli/output.js` 的 printer，同时累积出完整 message 供 Agent 判断是否需要继续调用工具；`agent.answer()` 返回完整的 `{ answer, sources }`，其中 `answer` 是各轮 content 的拼接，与屏幕上看到的一致；CLI 只在流结束后补印「参考来源」。等待首包最多 5 分钟（含加载模型），生成过程中连续 2 分钟没有新输出会判定为卡住并中止；用户按 Ctrl+C 时通过 `AbortSignal` 一路取消到底层请求。`npm run ask` 用同一个 printer，但思考过程写到 stderr、stdout 保持只有答案。
@@ -197,8 +197,8 @@ A：`npm run chroma` 需要在一个独立终端里持续运行，它是本地�
 **Q：提示 Ollama 里没有模型？**
 A：执行 `npm run models`，或手动 `ollama pull qwen3.5:9b && ollama pull bge-m3`。可用 `ollama list` 确认。
 
-**Q：回答「知识库中没有相关信息」但文档里明明有？**
-A：先试 `npm run ask -- "<更贴近原文措辞的问题>"`；仍不行就调低 `MIN_SIMILARITY`、调小 `CHUNK_SIZE`、增大 `TOP_K`，重新 `npm run ingest`。
+**Q：回答没用上知识库内容，也没标来源？**
+A：知识库是作答辅助，资料不足时模型会结合自己的知识回答，这类回答本来就不标 `[来源: xxx]`。如果你期望命中文档，先试 `npm run ask -- "<更贴近原文措辞的问题>"`；仍不行就调低 `MIN_SIMILARITY`、调小 `CHUNK_SIZE`、增大 `TOP_K`，重新 `npm run ingest`。
 
 **Q：支持 PDF / Word 吗？**
 A：目前只支持 `.md` / `.markdown` / `.txt`，保持依赖最小。要加 PDF，只需在 `src/core/ingest.js` 的 `scanDocs()` 里解析出纯文本后复用 `chunkFile()` 即可。
