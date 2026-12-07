@@ -1,6 +1,7 @@
 // @ts-check
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_COMMANDS, parseCommand, resolveCommand } from "./commands.js";
 
 /** 项目根目录：.env 与相对路径的 DOCS_DIR 都以它为基准，与从哪个目录启动无关。 */
 export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -29,6 +30,13 @@ export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.u
  * @property {number} maxCodeRounds 编码模式最多工具轮数
  * @property {number} maxToolResultChars 工具结果写入消息前的截断上限
  * @property {number} maxReadLines 单次读文件的行数上限
+ * @property {string} verifyCommand 收尾验证命令
+ * @property {readonly string[]} allowedCommands 内置白名单与允许追加的命令
+ * @property {boolean} autoApprove 仅对显式非交互场景生效
+ * @property {number} commandTimeoutMs 单条命令超时毫秒数
+ * @property {number} numCtx 模型上下文长度
+ * @property {string} codeCollection 代码索引使用的独立集合名
+ * @property {readonly string[]} codeExtensions 纳入代码索引的扩展名
  */
 
 /**
@@ -83,6 +91,71 @@ export function loadConfig(env) {
     return fallback;
   };
 
+  /** 提交、推送、删除与提权类子命令即便被写进白名单追加项也要拒绝。 */
+  const DANGEROUS_COMMANDS = new Set([
+    "commit",
+    "push",
+    "reset",
+    "clean",
+    "checkout",
+    "branch",
+    "tag",
+    "remote",
+    "config",
+    "-c",
+    "-e",
+    "--exec",
+    "--eval",
+  ]);
+
+  /** 解析逗号分隔的白名单追加项；非法项收集错误，不影响其他项。
+   * @param {string} key
+   */
+  const commands = (key) => {
+    /** @type {string[]} */
+    const extra = [];
+    for (const item of (env[key]?.trim() || "").split(",")) {
+      const text = item.trim();
+      if (!text) continue;
+      const parsed = parseCommand(text);
+      const subcommand = parsed.args?.[1] ?? parsed.args?.[0] ?? "";
+      if (
+        parsed.error ||
+        !parsed.command ||
+        !parsed.args ||
+        DANGEROUS_COMMANDS.has(subcommand.toLowerCase()) ||
+        resolveCommand({ command: parsed.command, args: parsed.args, allowed: [text] }).error
+      ) {
+        errors.push(`${key} 含非法项：${text}`);
+        continue;
+      }
+      if (!DEFAULT_COMMANDS.includes(text) && !extra.includes(text)) extra.push(text);
+    }
+    return Object.freeze([...DEFAULT_COMMANDS, ...extra]);
+  };
+
+  /** 解析逗号分隔的扩展名；非法项收集错误并整体回退默认值。
+   * @param {string} key
+   * @param {readonly string[]} fallback
+   */
+  const extensions = (key, fallback) => {
+    const raw = env[key]?.trim();
+    if (!raw) return Object.freeze([...fallback]);
+    /** @type {string[]} */
+    const list = [];
+    let invalid = false;
+    for (const item of raw.split(",")) {
+      const ext = item.trim().toLowerCase();
+      if (!/^\.[a-z0-9]+$/.test(ext)) {
+        errors.push(`${key} 含非法扩展名：${item.trim()}`);
+        invalid = true;
+        continue;
+      }
+      if (!list.includes(ext)) list.push(ext);
+    }
+    return Object.freeze(invalid ? [...fallback] : list);
+  };
+
   /** @type {Config} */
   const config = {
     ollamaHost: str("OLLAMA_HOST", "http://127.0.0.1:11434").replace(/\/+$/, ""),
@@ -107,6 +180,13 @@ export function loadConfig(env) {
     maxCodeRounds: int("MAX_CODE_ROUNDS", 12),
     maxToolResultChars: int("MAX_TOOL_RESULT_CHARS", 12000),
     maxReadLines: int("MAX_READ_LINES", 400),
+    verifyCommand: str("VERIFY_COMMAND", "npm run check"),
+    allowedCommands: commands("ALLOWED_COMMANDS"),
+    autoApprove: bool("AUTO_APPROVE", false),
+    commandTimeoutMs: int("COMMAND_TIMEOUT_MS", 120000),
+    numCtx: int("NUM_CTX", 16384),
+    codeCollection: str("CODE_COLLECTION", "code_index"),
+    codeExtensions: extensions("CODE_EXTENSIONS", [".js", ".ts", ".jsx", ".tsx", ".json", ".md"]),
   };
 
   if (config.webSearch && !config.tavilyApiKey) {

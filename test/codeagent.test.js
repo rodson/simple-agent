@@ -136,7 +136,14 @@ test("createPreload：超长预加载文本按上限截断", async () => {
 
 /** 只读循环用的假依赖：不启动 git 与向量库。 */
 /** @type {typeof import("../src/core/exec.js").runProcess} */
-const fakeRunProcess = async () => ({ code: 0, stdout: "", stderr: "", truncated: false, timedOut: false });
+const fakeRunProcess = async () => ({
+  code: 0,
+  stdout: "",
+  stderr: "",
+  truncated: false,
+  timedOut: false,
+  killed: false,
+});
 /** @type {typeof import("../src/core/store.js").search} */
 const noHits = async () => [];
 
@@ -160,7 +167,7 @@ async function tempWorkspace(t, overrides = {}) {
   return { root, config, workspace: createWorkspace({ root }) };
 }
 
-test("createCodeAgent：首轮消息含提示词与预加载，带六条声明且不强制检索", async (t) => {
+test("createCodeAgent：首轮消息含提示词与预加载，带十条声明且不强制检索", async (t) => {
   const { config, workspace } = await tempWorkspace(t);
   const { chat, calls } = fakeChat([{ content: "答案" }]);
   const agent = createCodeAgent({ config, chat, workspace, searchLocal: noHits, runProcess: fakeRunProcess });
@@ -172,7 +179,7 @@ test("createCodeAgent：首轮消息含提示词与预加载，带六条声明�
   assert.equal(first.messages[1].role, "system");
   assert.ok(first.messages[1].content.includes("工作区预加载资料"));
   assert.equal(first.messages.at(-1)?.content, "这个函数在哪？");
-  assert.equal(first.tools?.length, 6);
+  assert.equal(first.tools?.length, 10);
   assert.ok(!first.messages.some((/** @type {import("../src/core/ollama.js").ChatMessage} */ m) => m.role === "tool"));
 });
 
@@ -323,5 +330,115 @@ test("createCodeAgent：只读验收，完整回答后临时仓库内容与修�
   assert.equal(result.answer, "标记在 a.js:1");
   assert.deepEqual(await snapshot(), before);
   const tools = createCodeTools({ workspace, config, searchLocal: noHits, runProcess: fakeRunProcess });
-  assert.ok(Object.values(tools).every((tool) => tool.permission === "read"));
+  assert.equal(Object.values(tools).filter((tool) => tool.permission === "read").length, 7);
+  assert.equal(Object.values(tools).filter((tool) => tool.permission === "write").length, 2);
+  assert.equal(Object.values(tools).filter((tool) => tool.permission === "exec").length, 1);
+  assert.ok(Object.values(tools).every((tool) => tool.permission !== "network"));
+});
+
+/** @param {string} 文件 @param {string} 旧文本 @param {string} 新文本 */
+function 补丁文本(文件, 旧文本, 新文本) {
+  return ["*** 修改文件：" + 文件, "@@", "-" + 旧文本, "+" + 新文本, "*** 结束修改"].join("\n");
+}
+
+test("createCodeAgent：十条工具声明含两个写入与一个执行权限", async (t) => {
+  const { config, workspace } = await tempWorkspace(t);
+  const { chat, calls } = fakeChat([{ content: "答案" }]);
+  const agent = createCodeAgent({ config, chat, workspace, searchLocal: noHits, runProcess: fakeRunProcess });
+  await agent.answer("这个函数在哪？");
+  assert.equal(calls[0].tools?.length, 10);
+  const tools = createCodeTools({ workspace, config, searchLocal: noHits, runProcess: fakeRunProcess });
+  assert.equal(tools.apply_patch.permission, "write");
+  assert.equal(tools.write_file.permission, "write");
+  assert.equal(Object.values(tools).filter((tool) => tool.permission === "read").length, 7);
+});
+
+test("createCodeAgent：审批拒绝写入时零写入、错误交还模型并发出审批请求", async (t) => {
+  const { root, config, workspace } = await tempWorkspace(t);
+  const { chat, calls } = fakeChat([
+    { tool_calls: [toolCall("apply_patch", { patch: 补丁文本("a.js", "标记", "新标记") })] },
+    { content: "用户拒绝了写入" },
+  ]);
+  /** @type {import("../src/core/agent.js").AgentEvent[]} */
+  const events = [];
+  const agent = createCodeAgent({
+    config,
+    chat,
+    workspace,
+    searchLocal: noHits,
+    runProcess: fakeRunProcess,
+    policy: { allow: async () => false },
+  });
+  const result = await agent.answer("改一下 a.js", { onDelta: (event) => events.push(event) });
+  assert.equal(result.answer, "用户拒绝了写入");
+  assert.equal(await fs.readFile(path.join(root, "a.js"), "utf8"), "const 标记 = 1;\n");
+  const toolMessage = calls[1].messages.find(
+    (/** @type {import("../src/core/ollama.js").ChatMessage} */ m) => m.role === "tool",
+  );
+  assert.ok(toolMessage?.content.includes("用户拒绝执行该工具"));
+  assert.ok(events.some((event) => event.type === "approval_request"));
+});
+
+test("createCodeAgent：写入成功后差异、变更清单与撤销", async (t) => {
+  const { root, config, workspace } = await tempWorkspace(t);
+  const { chat } = fakeChat([
+    { tool_calls: [toolCall("apply_patch", { patch: 补丁文本("a.js", "标记", "新标记") })] },
+    { content: "已改好" },
+  ]);
+  /** @type {import("../src/core/agent.js").AgentEvent[]} */
+  const events = [];
+  const agent = createCodeAgent({
+    config,
+    chat,
+    workspace,
+    searchLocal: noHits,
+    runProcess: fakeRunProcess,
+    policy: { allow: async () => true },
+  });
+  const result = await agent.answer("改一下 a.js", { onDelta: (event) => events.push(event) });
+  assert.deepEqual(result.changes, ["a.js"]);
+  assert.ok(result.diff.includes("--- a.js"));
+  assert.equal(await fs.readFile(path.join(root, "a.js"), "utf8"), "const 新标记 = 1;\n");
+  assert.ok(events.some((event) => event.type === "diff" && event.text.includes("--- a.js")));
+  assert.ok(events.some((event) => event.type === "changes" && event.text.includes("a.js")));
+  const 撤销 = await agent.undo();
+  assert.deepEqual(撤销.restored, ["a.js"]);
+  assert.equal(await fs.readFile(path.join(root, "a.js"), "utf8"), "const 标记 = 1;\n");
+});
+
+test("createCodeAgent：已取消信号下不执行写入", async (t) => {
+  const { root, config, workspace } = await tempWorkspace(t);
+  const 控制器 = new AbortController();
+  控制器.abort();
+  const { chat } = fakeChat([
+    { tool_calls: [toolCall("apply_patch", { patch: 补丁文本("a.js", "标记", "新标记") })] },
+    { content: "不该到达" },
+  ]);
+  const agent = createCodeAgent({ config, chat, workspace, searchLocal: noHits, runProcess: fakeRunProcess });
+  await assert.rejects(
+    agent.answer("改一下 a.js", { signal: 控制器.signal }),
+    (err) => err instanceof Error && err.name === "AbortError",
+  );
+  assert.equal(await fs.readFile(path.join(root, "a.js"), "utf8"), "const 标记 = 1;\n");
+});
+
+test("createCodeAgent：应用上下文预算后仍保留最近工具结果", async (t) => {
+  const { root, config, workspace } = await tempWorkspace(t, { numCtx: 100, maxToolResultChars: 2000 });
+  await fs.writeFile(path.join(root, "long1.txt"), "第一份".repeat(100));
+  await fs.writeFile(path.join(root, "long2.txt"), "第二份".repeat(100));
+  const { chat, calls } = fakeChat([
+    {
+      tool_calls: [toolCall("read_file", { path: "long1.txt" }), toolCall("read_file", { path: "long2.txt" })],
+    },
+    { content: "答案" },
+  ]);
+  const agent = createCodeAgent({ config, chat, workspace, searchLocal: noHits, runProcess: fakeRunProcess });
+  const result = await agent.answer("标记在哪？");
+  assert.equal(result.answer, "答案");
+  const 工具消息 = calls[1].messages.filter(
+    (/** @type {import("../src/core/ollama.js").ChatMessage} */ m) => m.role === "tool",
+  );
+  assert.equal(工具消息.length, 1, "超预算时应丢弃早期工具结果");
+  assert.ok(工具消息[0].content.includes("第二份"));
+  assert.equal(calls[1].messages[0].content, buildCodeSystemPrompt());
 });

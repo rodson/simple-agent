@@ -13,7 +13,7 @@ const QUICK_TIMEOUT_MS = 10_000;
 /** 模型在内存里保留多久，避免每次提问都重新加载。 */
 const KEEP_ALIVE = "10m";
 /** Ollama 默认上下文较小，中文 RAG 资料容易被静默截断；温度调低让回答更贴近资料。 */
-const CHAT_OPTIONS = { temperature: 0.1, num_ctx: 16384 };
+const CHAT_OPTIONS = { temperature: 0.1, num_ctx: config.numCtx };
 
 /**
  * @typedef {{ function: { name: string, arguments: unknown } }} ToolCall

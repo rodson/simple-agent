@@ -9,6 +9,7 @@ import { loadConfig } from "../src/core/config.js";
 import { execFileSync } from "node:child_process";
 import { createWorkspace, WorkspaceError } from "../src/core/workspace.js";
 import { createCodeTools, GIT_SUBCOMMANDS } from "../src/core/tools/code.js";
+import { createIndexTool } from "../src/core/tools/index.js";
 import { createKnowledgeTool } from "../src/core/tools/knowledge.js";
 
 /** 每个测试自建临时工作区，结束即清理。
@@ -174,7 +175,7 @@ function setupWithProcess(root, calls) {
   /** @param {import("../src/core/exec.js").ProcessOptions} options */
   const runProcess = async (options) => {
     calls.push(options);
-    return { code: 0, stdout: "假输出\n", stderr: "", truncated: false, timedOut: false };
+    return { code: 0, stdout: "假输出\n", stderr: "", truncated: false, timedOut: false, killed: false };
   };
   return { workspace, tools: createCodeTools({ workspace, config, runProcess }) };
 }
@@ -208,8 +209,34 @@ test("git 工具：只放行 status 与 diff 子命令，路径拼接不能变�
   await tools.git_status.run({});
   await tools.git_diff.run({ path: "src/a.js --exec=危险" });
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0].args, ["-C", workspace.root, "status", "--short"]);
-  assert.deepEqual(calls[1].args, ["-C", workspace.root, "diff", "--", "src/a.js --exec=危险"]);
+  assert.deepEqual(calls[0].args, [
+    "-c",
+    "core.quotePath=false",
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "-C",
+    workspace.root,
+    "status",
+    "--short",
+    "--",
+    ".",
+  ]);
+  assert.deepEqual(calls[1].args, [
+    "-c",
+    "core.quotePath=false",
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "-C",
+    workspace.root,
+    "diff",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--",
+    "src/a.js --exec=危险",
+  ]);
   assert.equal(calls[1].command, "git");
   assert.equal(calls[1].cwd, workspace.root);
   assert.equal(calls[1].maxChars, loadConfig({}).config.maxToolResultChars);
@@ -236,7 +263,7 @@ test("createKnowledgeTool：查询带上条数与信号，结果只保留允许�
   assert.equal(tool.permission, "read");
 });
 
-test("createCodeTools：最终六个工具全部为只读权限", async (t) => {
+test("createCodeTools：最终十个工具为六只读两写入一执行一索引", async (t) => {
   const root = await tempRoot(t);
   const { tools } = setup(root);
   assert.deepEqual(Object.keys(tools), [
@@ -246,6 +273,85 @@ test("createCodeTools：最终六个工具全部为只读权限", async (t) => {
     "git_status",
     "git_diff",
     "search_knowledge_base",
+    "apply_patch",
+    "write_file",
+    "run_command",
+    "search_code_index",
   ]);
-  for (const tool of Object.values(tools)) assert.equal(tool.permission, "read");
+  assert.equal(Object.values(tools).filter((tool) => tool.permission === "read").length, 7);
+  assert.equal(Object.values(tools).filter((tool) => tool.permission === "write").length, 2);
+  assert.equal(Object.values(tools).filter((tool) => tool.permission === "exec").length, 1);
+});
+
+test("createIndexTool：查询与条数透传，错误交还模型", async () => {
+  /** @type {{ query: string, max?: number }[]} */
+  const 调用 = [];
+  const codeIndex = {
+    search: async (/** @type {string} */ query, /** @type {any} */ options) => {
+      调用.push({ query, max: options?.max });
+      return { query, matches: [{ path: "src/a.js", line: 1, text: "命中" }] };
+    },
+  };
+  const tool = createIndexTool({ config: loadConfig({}).config, codeIndex });
+  const 结果 = await tool.run({ query: "createCodeAgent", max: 5 });
+  assert.equal(结果.query, "createCodeAgent");
+  assert.deepEqual(结果.matches, [{ path: "src/a.js", line: 1, text: "命中" }]);
+  assert.equal(调用[0].max, 5);
+  assert.equal(tool.permission, "read");
+  const 故障工具 = createIndexTool({
+    config: loadConfig({}).config,
+    codeIndex: { search: async () => ({ query: "甲", matches: [], error: "集合不可达" }) },
+  });
+  assert.ok((await 故障工具.run({ query: "甲" })).error);
+});
+
+test("createCodeTools：索引工具始终存在且权限为只读", async (t) => {
+  const root = await tempRoot(t);
+  const { tools } = setup(root);
+  assert.ok(tools.search_code_index);
+  assert.equal(tools.search_code_index.permission, "read");
+  const 结果 = await tools.search_code_index.run({ query: "甲" });
+  assert.ok(结果.error || 结果.note, "未注入索引时应给出结构化提示");
+});
+
+test("read_file：空文件、超总行数请求与字符预算给出准确信息", async (t) => {
+  const root = await tempRoot(t);
+  await put(root, "empty.txt", "");
+  const 五十行 = Array.from({ length: 50 }, (_, i) => `第${i}行`).join("\n");
+  await put(root, "fifty.txt", 五十行);
+  const { tools } = setup(root);
+  const 空 = await tools.read_file.run({ path: "empty.txt" });
+  assert.equal(空.total_lines, 0);
+  assert.equal(空.text, "");
+  assert.equal(空.truncated, false);
+  const 超范围 = await tools.read_file.run({ path: "fifty.txt", end_line: 1000 });
+  assert.equal(超范围.end_line, 50);
+  assert.equal(超范围.truncated, false);
+  const 限量 = setup(root, { maxToolResultChars: 60 }).tools;
+  const 预算 = await 限量.read_file.run({ path: "fifty.txt" });
+  assert.equal(预算.truncated, true);
+  assert.ok(/** @type {number} */ (预算.end_line) < 50);
+});
+
+test("read_file：超大文件与二进制文件给出结构化拒绝", async (t) => {
+  const root = await tempRoot(t);
+  await put(root, "big.txt", "字".repeat(600000));
+  await put(root, "bin.dat", "文本\0更多");
+  const { tools } = setup(root);
+  assert.ok((await tools.read_file.run({ path: "big.txt" })).error);
+  assert.ok((await tools.read_file.run({ path: "bin.dat" })).error);
+});
+
+test("忽略规则：.gitignore 里的目录不进入目录树与检索结果", async (t) => {
+  const root = await tempRoot(t);
+  await put(root, ".gitignore", "ignored/\n");
+  await put(root, "ignored/a.js", "秘密标记\n");
+  await put(root, "src/a.js", "公开标记\n");
+  const { tools } = setup(root);
+  const 目录 = await tools.list_files.run({});
+  assert.ok(!(/** @type {string[]} */ (目录.files).some((文件) => 文件.includes("ignored"))));
+  const 命中 = await tools.search_code.run({ query: "秘密标记" });
+  assert.deepEqual(命中.matches, []);
+  const 可见 = await tools.search_code.run({ query: "公开标记" });
+  assert.ok(/** @type {string[]} */ (可见.matches).length > 0);
 });

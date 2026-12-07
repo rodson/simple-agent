@@ -42,13 +42,15 @@ npm start
 | `npm run doctor` | 检查 Ollama / 模型 / Chroma / 集合状态 |
 | `npm run ingest` | 增量导入 `docs/`（新增、修改、删除都会同步） |
 | `npm run reset` | 删除集合并重建（切换向量模型后必须使用） |
-| `npm start` | 交互式对话 |
+| `npm start` | 交互式对话，`AGENT_MODE` 或 `/mode` 可切到编码模式 |
+| `npm run code` | 编码模式交互入口（写入逐次审批） |
+| `npm run code:ask -- [--approve] "问题"` | 非交互编码问答，默认只读 |
 | `npm run ask -- [--thinking] "问题"` | 单次提问并退出 |
 | `npm test` | 单元测试（含 Agent 循环行为测试，不需要 Ollama / Chroma） |
 | `npm run lint` / `format` / `typecheck` | ESLint / Prettier / 基于 JSDoc 的 `tsc` 检查 |
 | `npm run check` | 一次跑完以上全部检查与测试 |
 
-对话中可用斜杠命令：`/ingest`、`/reset`（二次确认）、`/sources`（上次用到的片段）、`/thinking`、`/clear`、`/help`、`/exit`（或 `/quit`）。生成过程中按 Ctrl+C 中止本次回答，在提示符下按 Ctrl+C 退出。
+对话中可用斜杠命令：`/ingest`、`/reset`（二次确认）、`/sources`（上次用到的片段）、`/thinking`、`/mode`（模式切换）、`/clear`、`/help`、`/exit`（或 `/quit`）。生成过程中按 Ctrl+C 中止本次回答，在提示符下按 Ctrl+C 退出。
 
 ## 配置
 
@@ -71,8 +73,51 @@ npm start
 | `WEB_SEARCH` | `false` | 是否开启联网搜索 |
 | `TAVILY_API_KEY` | 空 | 开启联网时必填 |
 | `DOCS_DIR` | `docs` | 文档目录，相对路径以项目根目录为基准 |
+| `AGENT_MODE` | `knowledge` | `npm start` 的初始模式；取 `code` 时进入编码模式 |
+| `WORKSPACE_DIR` | `.` | 编码模式允许访问的工作区根 |
+| `MAX_CODE_ROUNDS` | `12` | 编码模式最多工具轮数 |
+| `MAX_TOOL_RESULT_CHARS` | `12000` | 工具结果进入消息前的字符上限 |
+| `MAX_READ_LINES` | `400` | 单次读文件的行数上限 |
+| `VERIFY_COMMAND` | `npm run check` | 收尾验证命令 |
+| `ALLOWED_COMMANDS` | 内置白名单 | 追加的验证命令，逗号分隔 |
+| `AUTO_APPROVE` | `false` | 仅对显式非交互场景生效 |
+| `COMMAND_TIMEOUT_MS` | `120000` | 单条命令超时 |
+| `NUM_CTX` | `16384` | 模型上下文长度 |
+| `CODE_COLLECTION` | `code_index` | 代码索引的独立集合 |
+| `CODE_EXTENSIONS` | `.js,.ts,.jsx,.tsx,.json,.md` | 纳入代码索引的扩展名 |
 
 > 改端口不必动 `package.json`：`CHROMA_PORT=8123 npm run chroma`，同时在 `.env` 里写同一个 `CHROMA_PORT`（`.env` 不会注入 `chroma` 脚本）。
+
+
+## 编码模式
+
+编码模式沿用同一套 Ollama 模型出口，但另有一条独立循环、独立的系统提示词与工具集；文档问答模式的输出格式与既有测试逐字不变。一次任务的闭环是：预加载目录树与 `git` 状态 → 只读工具定位代码 → 提出补丁 → 审批 → 记录检查点 → 落盘 → 运行白名单验证命令 → 失败信息交还模型继续修复 → 输出变更清单与验证结果。
+
+```bash
+npm run code                              # 交互式编码入口
+npm run code:ask -- "这个函数在哪？"       # 非交互，默认只读
+npm run code:ask -- --approve "修好测试"   # 显式授权写入（还需 AUTO_APPROVE=true）
+```
+
+编码入口的斜杠命令：
+
+| 指令 | 作用 |
+|---|---|
+| `/help` | 显示中文帮助 |
+| `/mode`（在 `npm start` 内） | 在文档问答与编码模式之间切换 |
+| `/plan` | 切换纯只读分析模式，只分析、不修改 |
+| `/diff` | 查看本次任务的差异 |
+| `/changes` | 查看本次任务改动的文件清单 |
+| `/undo` | 撤销本次任务的全部改动 |
+| `/test` | 手动运行验证命令 |
+| `/approve` | 在本会话内放行后续写入与执行 |
+| `/clear`、`/exit` | 清空历史、退出 |
+
+**护栏**：路径先解析再用真实路径校验，工作区外、向上跨越、符号链接逃逸、`package.json` / 锁文件 / `.env` 与密钥文件一律拒绝；写入采用「临时文件 + 原子重命名」，一个批次任一步失败整体回滚；每个回答一个检查点，`/undo` 只撤销最近一次任务且不会覆盖手工修改；命令白名单默认只放行 `npm test`、`npm run lint`、`npm run typecheck`、`npm run format:check`、`npm run check`、`node --test`、`git status`、`git diff`，禁用外壳、数组参数化、超时强杀进程组、输出截断与令牌脱敏；写入与执行默认逐次审批，确认前展示差异或完整命令；文件内容与命令输出统一标注为不可信资料。
+
+**验证闭环**：有写入后自动跑一次 `VERIFY_COMMAND`，失败信息截断后交还模型进入修复轮；达到 `MAX_CODE_ROUNDS` 或验证超时时如实报告未通过，不宣称完成。工具结果按 `MAX_TOOL_RESULT_CHARS` 截断，`NUM_CTX` 可配，超预算时优先丢弃早期工具结果、保留当前差异与失败信息；代码索引按符号边界切块、独立集合增量刷新，与字面检索组成混合检索。
+
+`npm run doctor` 会额外检查工作区可访问、`git` 可用、命令白名单有效与代码索引集合；`npm run check` 一次跑完代码检查、格式、类型与全部测试。
 
 ## 联网搜索（可选）
 
@@ -103,13 +148,23 @@ npm start
 │   │   ├── store.js      # Chroma 集合、写入、检索、清理
 │   │   ├── ingest.js     # 扫描、切块、增量导入
 │   │   ├── websearch.js  # 联网搜索（Tavily），唯一发起外部请求的模块
-│   │   ├── agent.js      # 系统提示词 + 工具 + Agent 循环
-│   │   └── health.js     # 依赖体检
-│   └── cli/              # output / chat / ask / ingest / doctor / models
-└── test/                 # units.test.js / agent.test.js / helpers.js
+│   │   ├── agent.js      # 文档问答模式的提示词 + 工具 + 循环
+│   │   ├── codeagent.js  # 编码模式提示词、预加载、验证与修复循环
+│   │   ├── patch.js      # 补丁解析、原子写与批次回滚
+│   │   ├── checkpoint.js # 任务级检查点与撤销
+│   │   ├── commands.js   # 命令白名单、参数校验与输出脱敏
+│   │   ├── codeindex.js  # 代码索引切块、增量刷新与混合检索
+│   │   ├── context.js    # 上下文预算与历史摘要
+│   │   ├── workspace.js  # 路径沙箱
+│   │   ├── approval.js   # 审批策略接口
+│   │   ├── exec.js       # 禁用外壳的子进程调用
+│   │   ├── health.js     # 依赖与编码模式体检
+│   │   └── tools/        # registry / knowledge / code / write / exec / index
+│   └── cli/              # output / chat / code / codeask / ask / ingest / doctor / models
+└── test/                 # 按模块划分的行为测试与基准测试
 ```
 
-推荐阅读顺序：`config.js` → `ollama.js` → `store.js` → `ingest.js` → `agent.js`（核心）→ `test/agent.test.js`（理解循环最快）→ `cli/`。
+推荐阅读顺序：`config.js` → `ollama.js` → `store.js` → `ingest.js` → `agent.js`（问答循环）→ `codeagent.js`（编码循环）→ `test/` → `cli/`。
 
 ## 实现要点
 
@@ -145,4 +200,4 @@ A：目前只支持 `.md` / `.markdown` / `.txt`。要加 PDF，在 `scanDocs()`
 
 ## 刻意未实现
 
-Web UI · 重排序 / 混合检索 · PDF 解析 · 多用户与鉴权 · Docker Compose · 网页正文抓取 / 搜索结果缓存。
+Web UI · 重排序 · PDF 解析 · 多用户与鉴权 · Docker Compose · 网页正文抓取 / 搜索结果缓存。

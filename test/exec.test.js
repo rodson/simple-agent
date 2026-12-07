@@ -2,6 +2,9 @@
 // @ts-check
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { runProcess } from "../src/core/exec.js";
 
 const NODE = process.execPath;
@@ -63,4 +66,49 @@ test("runProcess：命令不存在时返回带标准错误的结果而不是抛�
   const result = await runProcess({ command: "/不存在的目录/不存在的命令", args: [] });
   assert.notEqual(result.code, 0);
   assert.ok(result.stderr.length > 0);
+});
+
+test("runProcess：忽略终止信号的子进程在超时后被强杀结算", { timeout: 2500 }, async () => {
+  const result = await runProcess({
+    command: NODE,
+    args: ["-e", "process.on('SIGTERM',()=>{}); setTimeout(()=>{}, 5000)"],
+    timeoutMs: 100,
+  });
+  assert.equal(result.timedOut, true);
+  assert.equal(result.killed, true);
+});
+
+test("runProcess：取消时按进程组结束派生子进程", { timeout: 3000 }, async () => {
+  const 标识 = await fs.mkdtemp(path.join(os.tmpdir(), "进程组测试-"));
+  const 子进程号 = path.join(标识, "pid");
+  const 脚本 = [
+    "const fs = require('node:fs');",
+    "const { spawn } = require('node:child_process');",
+    "const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 5000)'], { stdio: 'ignore' });",
+    "fs.writeFileSync(process.argv[1], String(child.pid));",
+    "setTimeout(()=>{}, 5000);",
+  ].join("\n");
+  const 控制器 = new AbortController();
+  const 执行 = runProcess({ command: NODE, args: ["-e", 脚本, 子进程号], signal: 控制器.signal });
+  let 号 = "";
+  for (let i = 0; i < 50; i++) {
+    try {
+      号 = await fs.readFile(子进程号, "utf8");
+      break;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  assert.ok(号, "派生子进程应写出进程号");
+  控制器.abort();
+  await assertAborted(执行);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.throws(() => process.kill(Number(号), 0));
+  await fs.rm(标识, { recursive: true, force: true });
+});
+
+test("runProcess：多字节中文跨块输出不出现替换符", async () => {
+  const result = await runProcess({ command: NODE, args: ["-e", "process.stdout.write('中'.repeat(20000))"] });
+  assert.ok(!result.stdout.includes("�"));
+  assert.equal(result.truncated, true);
 });

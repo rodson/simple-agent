@@ -3,6 +3,7 @@ import { createInterface } from "node:readline/promises";
 import { assertConfig, config } from "../core/config.js";
 import { errorMessage, isAbort } from "../core/errors.js";
 import { createAgent } from "../core/agent.js";
+import { createCodeAgent } from "../core/codeagent.js";
 import { ingestDocs } from "../core/ingest.js";
 import { resetCollection } from "../core/store.js";
 import { runChecks } from "../core/health.js";
@@ -11,7 +12,8 @@ import { createPrinter, formatChecks, formatIngestReport, formatSources } from "
 /**
  * @typedef {import("../core/ollama.js").ChatMessage} ChatMessage
  * @typedef {import("../core/agent.js").Source} Source
- * @typedef {{ history: ChatMessage[], lastSources: Source[], showThinking: boolean, pendingReset: boolean }} Session
+ * @typedef {{ history: ChatMessage[], lastSources: Source[], showThinking: boolean, pendingReset: boolean,
+ *   mode: "knowledge" | "code" }} Session
  * @typedef {{ names: string[], help: string, run: (session: Session) => unknown }} Command
  */
 
@@ -58,6 +60,14 @@ const COMMANDS = [
     run: (session) => {
       session.showThinking = !session.showThinking;
       console.log(`${session.showThinking ? "已开启" : "已关闭"}思考过程展示。\n`);
+    },
+  },
+  {
+    names: ["/mode"],
+    help: "在文档问答与编码模式之间切换",
+    run: (session) => {
+      session.mode = session.mode === "code" ? "knowledge" : "code";
+      console.log(session.mode === "code" ? "已切换到编码模式（写入需逐次审批）。\n" : "已切换到文档问答模式。\n");
     },
   },
   {
@@ -173,9 +183,15 @@ async function main() {
   rl.setPrompt(PROMPT);
   rl.on("SIGINT", () => rl.close()); // 在提示符下按 Ctrl+C 退出
 
-  const agent = createAgent();
+  const agents = { knowledge: createAgent(), code: createCodeAgent() };
   /** @type {Session} */
-  const session = { history: [], lastSources: [], showThinking: config.showThinking, pendingReset: false };
+  const session = {
+    history: [],
+    lastSources: [],
+    showThinking: config.showThinking,
+    pendingReset: false,
+    mode: config.agentMode,
+  };
   const commandByName = new Map(COMMANDS.flatMap((command) => command.names.map((name) => [name, command])));
 
   rl.prompt();
@@ -195,7 +211,7 @@ async function main() {
         if (!command) console.log(`未知命令 ${input}，输入 /help 查看可用命令。\n`);
         else if ((await command.run(session)) === "exit") break;
       } else if (input) {
-        await ask(agent, rl, session, input);
+        await ask(session.mode === "code" ? agents.code : agents.knowledge, rl, session, input);
       }
     } catch (err) {
       console.error(`❌ ${errorMessage(err)}\n`);

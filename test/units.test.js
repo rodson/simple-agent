@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { loadConfig, projectRoot } from "../src/core/config.js";
+import { createApprovalPolicy } from "../src/core/approval.js";
+import { DEFAULT_COMMANDS } from "../src/core/commands.js";
 import { splitText, chunkFile } from "../src/core/ingest.js";
 import { hasModel } from "../src/core/ollama.js";
 import { normalizeResults } from "../src/core/websearch.js";
@@ -232,11 +234,105 @@ test("loadConfig：编码模式三项参数的非法值回退默认值并收集�
   assert.ok(errors.some((e) => e.includes("MAX_TOOL_RESULT_CHARS")));
 });
 
-test("编码入口：脚本指向只读交互入口，源码不含写入与命令执行能力", () => {
+test("编码入口：脚本指向编码交互入口，源码不含任意命令执行能力", () => {
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(pkg.scripts.code, "node src/cli/code.js");
   const source = fs.readFileSync(new URL("../src/cli/code.js", import.meta.url), "utf8");
-  assert.ok(source.includes("本阶段只读，不会修改任何文件"));
+  assert.ok(source.includes("写入需逐次审批"));
   assert.ok(source.includes("/help"));
   for (const forbidden of ["writeFile", "apply_patch", "run_command"]) assert.ok(!source.includes(forbidden));
+});
+
+test("编码入口：四个写入交互命令与审批确认提示齐备", () => {
+  const source = fs.readFileSync(new URL("../src/cli/code.js", import.meta.url), "utf8");
+  for (const name of ["/diff", "/changes", "/undo", "/approve"])
+    assert.ok(source.includes(`"${name}"`), `缺少命令：${name}`);
+  assert.ok(source.includes("确认请输入 y"));
+  for (const forbidden of ["git commit", "git push", "run_command"]) assert.ok(!source.includes(forbidden));
+});
+
+test("createApprovalPolicy：会话内放行只覆盖写入与执行，未知标签仍需审批", async () => {
+  let 询问次数 = 0;
+  const policy = createApprovalPolicy({
+    autoApprove: true,
+    request: async () => {
+      询问次数++;
+      return false;
+    },
+  });
+  assert.equal(await policy.allow({ permission: /** @type {any} */ ("delete"), title: "删除" }), false);
+  assert.equal(询问次数, 1);
+});
+
+test("loadConfig：验证闭环四项配置使用默认值", () => {
+  const { config, errors } = loadConfig({});
+  assert.deepEqual(errors, []);
+  assert.equal(config.verifyCommand, "npm run check");
+  assert.deepEqual(config.allowedCommands, DEFAULT_COMMANDS);
+  assert.equal(config.autoApprove, false);
+  assert.equal(config.commandTimeoutMs, 120000);
+});
+
+test("loadConfig：验证闭环四项配置可解析合法值", () => {
+  const { config, errors } = loadConfig({
+    ALLOWED_COMMANDS: "npm run mytask, node --test",
+    AUTO_APPROVE: "true",
+    COMMAND_TIMEOUT_MS: "5000",
+    VERIFY_COMMAND: "npm test",
+  });
+  assert.deepEqual(errors, []);
+  assert.equal(config.verifyCommand, "npm test");
+  assert.equal(config.autoApprove, true);
+  assert.equal(config.commandTimeoutMs, 5000);
+  assert.deepEqual(config.allowedCommands, [...DEFAULT_COMMANDS, "npm run mytask"]);
+  assert.ok(Object.isFrozen(config.allowedCommands));
+});
+
+test("loadConfig：非法超时与非法白名单项回退并收集错误", () => {
+  const { config, errors } = loadConfig({ COMMAND_TIMEOUT_MS: "abc", ALLOWED_COMMANDS: "rm -rf x, git push" });
+  assert.equal(config.commandTimeoutMs, 120000);
+  assert.deepEqual(config.allowedCommands, DEFAULT_COMMANDS);
+  assert.ok(errors.some((e) => e.includes("COMMAND_TIMEOUT_MS")));
+  assert.ok(errors.some((e) => e.includes("ALLOWED_COMMANDS")));
+});
+
+test("编码入口：/test 命令与验证结果展示齐备", () => {
+  const source = fs.readFileSync(new URL("../src/cli/code.js", import.meta.url), "utf8");
+  assert.ok(source.includes('"/test"'), "缺少 /test 命令");
+  assert.ok(source.includes("验证结果"));
+  assert.ok(source.includes("手动运行验证命令"));
+});
+
+test("loadConfig：上下文与索引三项配置使用默认值", () => {
+  const { config, errors } = loadConfig({});
+  assert.deepEqual(errors, []);
+  assert.equal(config.numCtx, 16384);
+  assert.equal(config.codeCollection, "code_index");
+  assert.deepEqual(config.codeExtensions, [".js", ".ts", ".jsx", ".tsx", ".json", ".md"]);
+});
+
+test("loadConfig：上下文与索引三项配置可解析合法值并去重扩展名", () => {
+  const { config, errors } = loadConfig({
+    NUM_CTX: " 8192 ",
+    CODE_COLLECTION: "my_code",
+    CODE_EXTENSIONS: ".js, .tsx, .js",
+  });
+  assert.deepEqual(errors, []);
+  assert.equal(config.numCtx, 8192);
+  assert.equal(config.codeCollection, "my_code");
+  assert.deepEqual(config.codeExtensions, [".js", ".tsx"]);
+  assert.ok(Object.isFrozen(config.codeExtensions));
+});
+
+test("loadConfig：非法上下文参数与扩展名回退并收集错误", () => {
+  const { config, errors } = loadConfig({ NUM_CTX: "abc", CODE_EXTENSIONS: "js, .ts" });
+  assert.equal(config.numCtx, 16384);
+  assert.deepEqual(config.codeExtensions, [".js", ".ts", ".jsx", ".tsx", ".json", ".md"]);
+  assert.ok(errors.some((e) => e.includes("NUM_CTX")));
+  assert.ok(errors.some((e) => e.includes("CODE_EXTENSIONS")));
+});
+
+test("模型出口：对话上下文长度从配置读取", () => {
+  const source = fs.readFileSync(new URL("../src/core/ollama.js", import.meta.url), "utf8");
+  assert.ok(source.includes("config.numCtx"));
 });
