@@ -26,6 +26,9 @@ export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.u
  * @property {string} tavilyApiKey
  * @property {"knowledge" | "code"} agentMode 问答模式保持现状；编码模式由后续阶段启用
  * @property {string} workspaceDir 编码模式允许访问的工作区根（绝对路径）
+ * @property {number} maxCodeRounds 编码模式最多工具轮数
+ * @property {number} maxToolResultChars 工具结果写入消息前的截断上限
+ * @property {number} maxReadLines 单次读文件的行数上限
  */
 
 /**
@@ -101,6 +104,9 @@ export function loadConfig(env) {
     tavilyApiKey: str("TAVILY_API_KEY", ""),
     agentMode: choice("AGENT_MODE", "knowledge", ["knowledge", "code"]),
     workspaceDir: path.resolve(projectRoot, str("WORKSPACE_DIR", ".")),
+    maxCodeRounds: int("MAX_CODE_ROUNDS", 12),
+    maxToolResultChars: int("MAX_TOOL_RESULT_CHARS", 12000),
+    maxReadLines: int("MAX_READ_LINES", 400),
   };
 
   if (config.webSearch && !config.tavilyApiKey) {

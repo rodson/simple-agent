@@ -14,6 +14,7 @@
     "ingest": "node src/cli/ingest.js",
     "reset": "node src/cli/ingest.js --reset",
     "start": "node src/cli/chat.js",
+    "code": "node src/cli/code.js",
     "ask": "node src/cli/ask.js",
     "test": "node --test",
     "lint": "eslint .",

@@ -2,6 +2,7 @@
 // @ts-check
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import { loadConfig, projectRoot } from "../src/core/config.js";
 import { splitText, chunkFile } from "../src/core/ingest.js";
@@ -194,4 +195,48 @@ test("formatChecks：失败项附带多行提示", () => {
     { ok: false, label: "失败", hint: "第一行\n第二行" },
   ]);
   assert.equal(text, "✅ 通过\n❌ 失败\n   → 第一行\n   → 第二行");
+});
+
+test("loadConfig：编码模式的三项参数使用默认值", () => {
+  const { config, errors } = loadConfig({});
+  assert.deepEqual(errors, []);
+  assert.equal(config.maxCodeRounds, 12);
+  assert.equal(config.maxToolResultChars, 12000);
+  assert.equal(config.maxReadLines, 400);
+});
+
+test("loadConfig：编码模式的三项参数可解析合法值且去掉首尾空格", () => {
+  const { config, errors } = loadConfig({
+    MAX_CODE_ROUNDS: " 20 ",
+    MAX_TOOL_RESULT_CHARS: "8000",
+    MAX_READ_LINES: "50",
+  });
+  assert.deepEqual(errors, []);
+  assert.equal(config.maxCodeRounds, 20);
+  assert.equal(config.maxToolResultChars, 8000);
+  assert.equal(config.maxReadLines, 50);
+});
+
+test("loadConfig：编码模式三项参数的非法值回退默认值并收集全部错误", () => {
+  const { config, errors } = loadConfig({
+    MAX_CODE_ROUNDS: "abc",
+    MAX_READ_LINES: "0",
+    MAX_TOOL_RESULT_CHARS: "-1",
+  });
+  assert.equal(errors.length, 3);
+  assert.equal(config.maxCodeRounds, 12);
+  assert.equal(config.maxToolResultChars, 12000);
+  assert.equal(config.maxReadLines, 400);
+  assert.ok(errors.some((e) => e.includes("MAX_CODE_ROUNDS")));
+  assert.ok(errors.some((e) => e.includes("MAX_READ_LINES")));
+  assert.ok(errors.some((e) => e.includes("MAX_TOOL_RESULT_CHARS")));
+});
+
+test("编码入口：脚本指向只读交互入口，源码不含写入与命令执行能力", () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(pkg.scripts.code, "node src/cli/code.js");
+  const source = fs.readFileSync(new URL("../src/cli/code.js", import.meta.url), "utf8");
+  assert.ok(source.includes("本阶段只读，不会修改任何文件"));
+  assert.ok(source.includes("/help"));
+  for (const forbidden of ["writeFile", "apply_patch", "run_command"]) assert.ok(!source.includes(forbidden));
 });
