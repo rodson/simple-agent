@@ -6,6 +6,26 @@
  * @typedef {{ write(text: string): unknown }} Writable
  */
 
+// 编码模式新增事件类型的中文标签；思考、回答、提示仍由 createPrinter 原有分支处理。
+/** @type {Record<string, string>} */
+const EVENT_LABELS = {
+  tool_call: "🔧 工具调用：",
+  tool_result: "📄 工具结果：",
+  diff: "📝 差异：",
+  command_output: "🖥️ 命令输出：",
+  approval_request: "❓ 审批请求：",
+  changes: "📋 变更清单：",
+};
+
+/**
+ * 把新增事件拼成一行可直接打印的文字；其余事件返回空串。
+ * @param {AgentEvent} event
+ */
+export function formatAgentEvent(event) {
+  const label = EVENT_LABELS[event.type];
+  return label && event.text ? `${label}${event.text}` : "";
+}
+
 /**
  * 拼出可直接打印的「参考来源」文本。
  * 只有本次确实用到网络来源时，才给每条加上 [本地] / [网络] 标签。
@@ -42,18 +62,30 @@ export function createPrinter({
   let lastThinkingRound = -1;
   let lastContentRound = -1;
   let afterNotice = false; // 刚打印完提示，光标已在新行开头
+  let afterDisplayEvent = false; // 新事件只落在 thinkingOut，不该改变 answerOut 的分段方式
 
   /** @param {AgentEvent} event */
   const onDelta = (event) => {
     if (!event.text) return;
+    // 新增事件与 notice 同路输出：走 thinkingOut，ask 的 stdout 仍只有答案与来源
+    if (event.type !== "notice" && EVENT_LABELS[event.type]) {
+      const newline = (thinkingStarted || answerStarted) && !afterNotice;
+      thinkingOut.write(`${newline ? "\n" : ""}${formatAgentEvent(event)}\n`);
+      afterNotice = true;
+      afterDisplayEvent = true;
+      return;
+    }
     if (event.type === "notice") {
       // ask 模式下走 stderr，不污染 stdout 的「回答 + 参考来源」
       const newline = (thinkingStarted || answerStarted) && !afterNotice;
       thinkingOut.write(`${newline ? "\n" : ""}${event.text}\n`);
       afterNotice = true;
+      afterDisplayEvent = false;
       return;
     }
 
+    // 到这里只剩思考与回答两类增量事件，其他类型一律不写进回答输出
+    if (event.type !== "thinking" && event.type !== "content") return;
     const { type, text, round } = event;
     if (type === "thinking") {
       if (!showThinking) return;
@@ -65,6 +97,7 @@ export function createPrinter({
       }
       lastThinkingRound = round;
       afterNotice = false;
+      afterDisplayEvent = false;
       thinkingOut.write(text.replace(/\n/g, "\n  "));
       return;
     }
@@ -74,9 +107,11 @@ export function createPrinter({
       answerOut.write(answerPrefix);
       answerStarted = true;
     } else if (round !== lastContentRound) {
-      answerOut.write(afterNotice ? "\n" : "\n\n");
+      // 只有 notice 才让 answerOut 少空一行；新事件走另一路输出，回答仍按 Agent 的 \n\n 拼接
+      answerOut.write(afterNotice && !afterDisplayEvent ? "\n" : "\n\n");
     }
     afterNotice = false;
+    afterDisplayEvent = false;
     lastContentRound = round;
     answerOut.write(text);
   };

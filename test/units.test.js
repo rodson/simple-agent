@@ -7,7 +7,7 @@ import { loadConfig, projectRoot } from "../src/core/config.js";
 import { splitText, chunkFile } from "../src/core/ingest.js";
 import { hasModel } from "../src/core/ollama.js";
 import { normalizeResults } from "../src/core/websearch.js";
-import { formatSources, createPrinter, formatChecks } from "../src/cli/output.js";
+import { formatSources, createPrinter, formatChecks, formatAgentEvent } from "../src/cli/output.js";
 import { memoryOut } from "./helpers.js";
 
 test("loadConfig：没有任何环境变量时使用默认值且没有错误", () => {
@@ -43,6 +43,31 @@ test("loadConfig：非法值回退默认值并收集所有错误，而不是抛�
 test("loadConfig：DOCS_DIR 相对路径以项目根目录为基准", () => {
   assert.equal(loadConfig({ DOCS_DIR: "my-notes" }).config.docsDir, path.join(projectRoot, "my-notes"));
   assert.equal(loadConfig({ DOCS_DIR: "/tmp/kb" }).config.docsDir, "/tmp/kb");
+});
+
+test("loadConfig：默认 AGENT_MODE 为 knowledge，WORKSPACE_DIR 为项目根目录", () => {
+  const { config, errors } = loadConfig({});
+  assert.deepEqual(errors, []);
+  assert.equal(config.agentMode, "knowledge");
+  assert.equal(config.workspaceDir, projectRoot);
+});
+
+test("loadConfig：AGENT_MODE 非法值回退 knowledge 并收集错误", () => {
+  const { config, errors } = loadConfig({ AGENT_MODE: "robot", TOP_K: "abc" });
+  assert.equal(config.agentMode, "knowledge");
+  assert.equal(errors.length, 2);
+  assert.ok(errors.some((e) => e.includes("AGENT_MODE")));
+});
+
+test("loadConfig：AGENT_MODE 为 code 时不产生错误", () => {
+  const { config, errors } = loadConfig({ AGENT_MODE: " code " });
+  assert.deepEqual(errors, []);
+  assert.equal(config.agentMode, "code");
+});
+
+test("loadConfig：WORKSPACE_DIR 相对路径以项目根目录为基准", () => {
+  assert.equal(loadConfig({ WORKSPACE_DIR: "work" }).config.workspaceDir, path.join(projectRoot, "work"));
+  assert.equal(loadConfig({ WORKSPACE_DIR: "/tmp/ws" }).config.workspaceDir, "/tmp/ws");
 });
 
 test("splitText：短文本只切出一块", () => {
@@ -126,6 +151,41 @@ test("createPrinter：模型没有流式输出 content 时，finish 兜底打印
   printer.onDelta({ type: "notice", text: "🌐 提示" });
   printer.finish({ answer: "兜底答案", sources: [] });
   assert.equal(out.text, "🌐 提示\n兜底答案\n");
+});
+
+test("formatAgentEvent：六种新事件带中文标签，流式与提示事件不在此渲染", () => {
+  assert.equal(formatAgentEvent({ type: "tool_call", text: "read_file src/a.js" }), "🔧 工具调用：read_file src/a.js");
+  assert.equal(formatAgentEvent({ type: "tool_result", text: "命中 2 处" }), "📄 工具结果：命中 2 处");
+  assert.equal(formatAgentEvent({ type: "diff", text: "-旧\n+新" }), "📝 差异：-旧\n+新");
+  assert.equal(formatAgentEvent({ type: "command_output", text: "39 个测试通过" }), "🖥️ 命令输出：39 个测试通过");
+  assert.equal(formatAgentEvent({ type: "approval_request", text: "写入 src/a.js？" }), "❓ 审批请求：写入 src/a.js？");
+  assert.equal(formatAgentEvent({ type: "changes", text: "src/a.js" }), "📋 变更清单：src/a.js");
+  assert.equal(formatAgentEvent({ type: "notice", text: "提示" }), "");
+  assert.equal(formatAgentEvent({ type: "thinking", text: "想", round: 0 }), "");
+});
+
+test("createPrinter：新事件走 thinkingOut，回答输出仍只有答案与来源", () => {
+  const answerOut = memoryOut();
+  const thinkingOut = memoryOut();
+  const printer = createPrinter({ showThinking: false, answerOut, thinkingOut });
+  printer.onDelta({ type: "diff", text: "-旧\n+新" });
+  printer.onDelta({ type: "approval_request", text: "写入 src/a.js？" });
+  assert.equal(thinkingOut.text, "📝 差异：-旧\n+新\n❓ 审批请求：写入 src/a.js？\n");
+  assert.equal(answerOut.text, "");
+  printer.finish({ answer: "答案", sources: [] });
+  assert.equal(answerOut.text, "答案\n");
+});
+
+test("createPrinter：新事件不影响回答输出的分段，两轮 content 之间仍空一行", () => {
+  const answerOut = memoryOut();
+  const thinkingOut = memoryOut();
+  const printer = createPrinter({ showThinking: false, answerOut, thinkingOut });
+  printer.onDelta({ type: "content", text: "先查一下。", round: 0 });
+  printer.onDelta({ type: "tool_result", text: "命中 2 处" });
+  printer.onDelta({ type: "content", text: "答案。", round: 1 });
+  printer.finish({ answer: "", sources: [] });
+  assert.equal(answerOut.text, "先查一下。\n\n答案。\n");
+  assert.equal(thinkingOut.text, "\n📄 工具结果：命中 2 处\n");
 });
 
 test("formatChecks：失败项附带多行提示", () => {

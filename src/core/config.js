@@ -24,6 +24,8 @@ export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.u
  * @property {boolean} queryRewrite 有对话历史时，先结合上下文把追问改写成独立的检索语句
  * @property {boolean} webSearch
  * @property {string} tavilyApiKey
+ * @property {"knowledge" | "code"} agentMode 问答模式保持现状；编码模式由后续阶段启用
+ * @property {string} workspaceDir 编码模式允许访问的工作区根（绝对路径）
  */
 
 /**
@@ -69,6 +71,15 @@ export function loadConfig(env) {
     return fallback;
   };
 
+  /** @template {string} T @param {string} key @param {T} fallback @param {readonly T[]} allowed @returns {T} */
+  const choice = (key, fallback, allowed) => {
+    const raw = env[key]?.trim();
+    if (!raw) return fallback;
+    if (allowed.includes(/** @type {T} */ (raw))) return /** @type {T} */ (raw);
+    errors.push(`${key} 必须是 ${allowed.join(" / ")}，当前值：${raw}`);
+    return fallback;
+  };
+
   /** @type {Config} */
   const config = {
     ollamaHost: str("OLLAMA_HOST", "http://127.0.0.1:11434").replace(/\/+$/, ""),
@@ -88,6 +99,8 @@ export function loadConfig(env) {
     queryRewrite: bool("QUERY_REWRITE", true),
     webSearch: bool("WEB_SEARCH", false),
     tavilyApiKey: str("TAVILY_API_KEY", ""),
+    agentMode: choice("AGENT_MODE", "knowledge", ["knowledge", "code"]),
+    workspaceDir: path.resolve(projectRoot, str("WORKSPACE_DIR", ".")),
   };
 
   if (config.webSearch && !config.tavilyApiKey) {

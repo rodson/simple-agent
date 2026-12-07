@@ -17,7 +17,9 @@ import { webSearch, WEB_SEARCH_LIMIT } from "./websearch.js";
  * @typedef {SearchHit & { kind: "local" }} LocalSource
  * @typedef {LocalSource | WebResult} Source
  *
- * @typedef {{ type: "thinking" | "content", text: string, round: number } | { type: "notice", text: string }} AgentEvent
+ * @typedef {{ type: "thinking" | "content", text: string, round: number } | { type: "notice", text: string } |
+ *   { type: "tool_call" | "tool_result" | "diff" | "command_output" | "approval_request" | "changes",
+ *     text: string }} AgentEvent
  * @typedef {{ answer: string, sources: Source[] }} AgentAnswer
  *
  * @typedef {object} AgentDeps 外部依赖，测试时可以换成假的实现
